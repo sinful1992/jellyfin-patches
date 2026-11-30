@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sinful1992 <sinful1992@gmail.com>
+Date: Mon, 30 Nov 2026 10:26:19 +0000
+Subject: [PATCH] Playlist move: index math in a helper + exhaustive test (2815
+ moves, hidden entries)
+
+---
+ .../Playlists/PlaylistManager.cs              | 41 ++++++---
+ .../Playlists/PlaylistMoveTests.cs            | 92 +++++++++++++++++++
+ 2 files changed, 122 insertions(+), 11 deletions(-)
+ create mode 100644 tests/Jellyfin.Server.Implementations.Tests/Playlists/PlaylistMoveTests.cs
+
+diff --git a/Emby.Server.Implementations/Playlists/PlaylistManager.cs b/Emby.Server.Implementations/Playlists/PlaylistManager.cs
+index dc0b4031b3..27cd3f66e3 100644
+--- a/Emby.Server.Implementations/Playlists/PlaylistManager.cs
++++ b/Emby.Server.Implementations/Playlists/PlaylistManager.cs
+@@ -311,6 +311,30 @@ namespace Emby.Server.Implementations.Playlists
+             return newPriorIndexAllChildren + 1;
+         }
+ 
++        /// <summary>
++        /// Index in the full list (after the moved entry is removed) at which to insert it,
++        /// given its new index among the items the user can see.
++        /// </summary>
++        /// <param name="oldIndexAll">Old index of the moved entry in the full list.</param>
++        /// <param name="oldIndexAccessible">Old index of the moved entry among the accessible items.</param>
++        /// <param name="newIndex">Requested index among the accessible items.</param>
++        /// <param name="accessibleCount">Number of accessible items.</param>
++        /// <param name="accessibleToAllIndex">Maps an accessible index to its index in the full list.</param>
++        /// <returns>The insert index.</returns>
++        internal static int GetMoveInsertIndex(int oldIndexAll, int oldIndexAccessible, int newIndex, int accessibleCount, Func<int, int> accessibleToAllIndex)
++        {
++            var movingDown = oldIndexAccessible >= 0 && newIndex > oldIndexAccessible;
++            var newPriorItemIndex = movingDown ? Math.Min(newIndex, accessibleCount - 1) : Math.Max(newIndex - 1, 0);
++            var newPriorItemIndexOnAllChildren = accessibleToAllIndex(newPriorItemIndex);
++            if (oldIndexAll >= 0 && oldIndexAll < newPriorItemIndexOnAllChildren)
++            {
++                // Removing the moved item shifts its new prior item down by one.
++                newPriorItemIndexOnAllChildren--;
++            }
++
++            return DetermineAdjustedIndex(newPriorItemIndexOnAllChildren, newIndex);
++        }
++
+         public async Task MoveItemAsync(string playlistId, string entryId, int newIndex, Guid callingUserId)
+         {
+             if (_libraryManager.GetItemById(playlistId) is not Playlist playlist)
+@@ -330,17 +354,12 @@ namespace Emby.Server.Implementations.Playlists
+                 return;
+             }
+ 
+-            var movingDown = oldIndexAccessible >= 0 && newIndex > oldIndexAccessible;
+-            var newPriorItemIndex = movingDown ? Math.Min(newIndex, accessibleChildren.Length - 1) : Math.Max(newIndex - 1, 0);
+-            var newPriorItemId = accessibleChildren[newPriorItemIndex].Item1.ItemId;
+-            var newPriorItemIndexOnAllChildren = children.FindIndex(c => c.Item1.ItemId.Equals(newPriorItemId));
+-            if (oldIndexAll >= 0 && oldIndexAll < newPriorItemIndexOnAllChildren)
+-            {
+-                // Removing the moved item shifts its new prior item down by one.
+-                newPriorItemIndexOnAllChildren--;
+-            }
+-
+-            var adjustedNewIndex = DetermineAdjustedIndex(newPriorItemIndexOnAllChildren, newIndex);
++            var adjustedNewIndex = GetMoveInsertIndex(
++                oldIndexAll,
++                oldIndexAccessible,
++                newIndex,
++                accessibleChildren.Length,
++                i => children.FindIndex(c => c.Item1.ItemId.Equals(accessibleChildren[i].Item1.ItemId)));
+ 
+             var item = playlist.LinkedChildren.FirstOrDefault(i => string.Equals(entryId, i.ItemId?.ToString("N", CultureInfo.InvariantCulture), StringComparison.OrdinalIgnoreCase));
+             if (item is null)
+diff --git a/tests/Jellyfin.Server.Implementations.Tests/Playlists/PlaylistMoveTests.cs b/tests/Jellyfin.Server.Implementations.Tests/Playlists/PlaylistMoveTests.cs
+new file mode 100644
+index 0000000000..4835335436
+--- /dev/null
++++ b/tests/Jellyfin.Server.Implementations.Tests/Playlists/PlaylistMoveTests.cs
+@@ -0,0 +1,92 @@
++using System;
++using System.Collections.Generic;
++using System.Linq;
++using Emby.Server.Implementations.Playlists;
++using Xunit;
++
++namespace Jellyfin.Server.Implementations.Tests.Playlists;
++
++/// <summary>
++/// Moves an entry the way MoveItemAsync does, for every playlist of up to 7 entries,
++/// every mix of visible and hidden entries, every visible entry and every target index.
++/// </summary>
++public class PlaylistMoveTests
++{
++    private static List<int> Move(IReadOnlyList<int> all, IReadOnlyList<bool> visible, int entry, int newIndex)
++    {
++        var accessible = all.Where((_, i) => visible[i]).ToArray();
++        var oldIndexAll = all.ToList().IndexOf(entry);
++        var oldIndexAccessible = Array.IndexOf(accessible, entry);
++        var list = all.ToList();
++        if (oldIndexAccessible == newIndex)
++        {
++            return list;
++        }
++
++        var insertAt = PlaylistManager.GetMoveInsertIndex(
++            oldIndexAll,
++            oldIndexAccessible,
++            newIndex,
++            accessible.Length,
++            i => list.IndexOf(accessible[i]));
++
++        list.Remove(entry);
++        if (newIndex >= list.Count)
++        {
++            list.Add(entry);
++        }
++        else
++        {
++            list.Insert(insertAt, entry);
++        }
++
++        return list;
++    }
++
++    [Fact]
++    public void EveryMove_PutsEntryAtRequestedVisibleIndex_AndKeepsHiddenOrder()
++    {
++        var failures = new List<string>();
++        var cases = 0;
++        for (var n = 1; n <= 7; n++)
++        {
++            var all = Enumerable.Range(0, n).ToArray();
++            for (var mask = 0; mask < (1 << n); mask++)
++            {
++                var visible = all.Select(i => ((mask >> i) & 1) == 1).ToArray();
++                var accessible = all.Where((_, i) => visible[i]).ToArray();
++                foreach (var entry in accessible)
++                {
++                    for (var newIndex = 0; newIndex < accessible.Length; newIndex++)
++                    {
++                        cases++;
++                        var result = Move(all, visible, entry, newIndex);
++
++                        var expected = accessible.Where(x => x != entry).ToList();
++                        expected.Insert(newIndex, entry);
++                        var hidden = all.Where((_, i) => !visible[i]).ToList();
++
++                        if (result.Count != n
++                            || !result.Where(expected.Contains).SequenceEqual(expected)
++                            || !result.Where(hidden.Contains).SequenceEqual(hidden))
++                        {
++                            failures.Add($"n={n} mask={mask} entry={entry} newIndex={newIndex} -> [{string.Join(",", result)}]");
++                        }
++                    }
++                }
++            }
++        }
++
++        Assert.Equal(2815, cases);
++        Assert.Empty(failures);
++    }
++
++    [Fact]
++    public void MoveDownPastHiddenEntry_LandsAfterNextVisible()
++    {
++        // 0 visible, 1 hidden, 2 visible: moving 0 to visible index 1 must put it after 2.
++        var result = Move(new[] { 0, 1, 2 }, new[] { true, false, true }, 0, 1);
++
++        Assert.Equal(new[] { 1, 2, 0 }, result);
++    }
++}

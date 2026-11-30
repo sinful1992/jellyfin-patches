@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sinful1992 <sinful1992@gmail.com>
+Date: Mon, 30 Nov 2026 10:22:06 +0000
+Subject: [PATCH] Log client-aborted requests at debug instead of error
+
+---
+ .../Middleware/ExceptionMiddleware.cs         |  11 ++
+ .../Middleware/ExceptionMiddlewareTests.cs    | 119 ++++++++++++++++++
+ 2 files changed, 130 insertions(+)
+ create mode 100644 tests/Jellyfin.Api.Tests/Middleware/ExceptionMiddlewareTests.cs
+
+diff --git a/Jellyfin.Api/Middleware/ExceptionMiddleware.cs b/Jellyfin.Api/Middleware/ExceptionMiddleware.cs
+index acbb4877d4..54f3498199 100644
+--- a/Jellyfin.Api/Middleware/ExceptionMiddleware.cs
++++ b/Jellyfin.Api/Middleware/ExceptionMiddleware.cs
+@@ -64,6 +64,17 @@ public class ExceptionMiddleware
+ 
+             ex = GetActualException(ex);
+ 
++            // The client closed the request (a seek or a stop aborts the pending HLS segment).
++            // Nobody is left to read a response, and it is not a server error.
++            if (ex is OperationCanceledException && context.RequestAborted.IsCancellationRequested)
++            {
++                _logger.LogDebug(
++                    "Request cancelled by the client. URL {Method} {Url}.",
++                    context.Request.Method,
++                    context.Request.Path);
++                return;
++            }
++
+             bool ignoreStackTrace =
+                 ex is SocketException
+                 || ex is IOException
+diff --git a/tests/Jellyfin.Api.Tests/Middleware/ExceptionMiddlewareTests.cs b/tests/Jellyfin.Api.Tests/Middleware/ExceptionMiddlewareTests.cs
+new file mode 100644
+index 0000000000..d411f4ef86
+--- /dev/null
++++ b/tests/Jellyfin.Api.Tests/Middleware/ExceptionMiddlewareTests.cs
+@@ -0,0 +1,119 @@
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Threading;
++using System.Threading.Tasks;
++using Jellyfin.Api.Middleware;
++using MediaBrowser.Controller.Configuration;
++using Microsoft.AspNetCore.Hosting;
++using Microsoft.AspNetCore.Http;
++using Microsoft.Extensions.Hosting;
++using Microsoft.Extensions.Logging;
++using Moq;
++using Xunit;
++
++namespace Jellyfin.Api.Tests.Middleware;
++
++public class ExceptionMiddlewareTests
++{
++    private static (ExceptionMiddleware Middleware, ListLogger Logger) Create(Exception toThrow)
++    {
++        var logger = new ListLogger();
++        var env = new Mock<IWebHostEnvironment>();
++        env.SetupGet(e => e.EnvironmentName).Returns(Environments.Production);
++        var middleware = new ExceptionMiddleware(
++            _ => throw toThrow,
++            logger,
++            Mock.Of<IServerConfigurationManager>(),
++            env.Object);
++        return (middleware, logger);
++    }
++
++    private static DefaultHttpContext Context(bool aborted)
++    {
++        var context = new DefaultHttpContext();
++        context.Request.Method = "GET";
++        context.Request.Path = "/videos/x/hls1/main/600.ts";
++        context.Response.Body = new MemoryStream();
++        if (aborted)
++        {
++            var cts = new CancellationTokenSource();
++            cts.Cancel();
++            context.RequestAborted = cts.Token;
++        }
++
++        return context;
++    }
++
++    [Fact]
++    public async Task ClientAbort_TaskCanceled_LogsDebugOnly_NoResponse()
++    {
++        var (middleware, logger) = Create(new TaskCanceledException());
++        var context = Context(aborted: true);
++
++        await middleware.Invoke(context);
++
++        Assert.DoesNotContain(logger.Entries, e => e.Level >= LogLevel.Warning);
++        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Debug);
++        Assert.Equal(0, context.Response.Body.Length);
++    }
++
++    [Fact]
++    public async Task ClientAbort_WrappedInAggregate_LogsDebugOnly()
++    {
++        var (middleware, logger) = Create(new AggregateException(new OperationCanceledException()));
++
++        await middleware.Invoke(Context(aborted: true));
++
++        Assert.DoesNotContain(logger.Entries, e => e.Level >= LogLevel.Warning);
++    }
++
++    [Fact]
++    public async Task ServerSideCancel_ClientStillConnected_StillLogsError()
++    {
++        // A timeout or shutdown inside the server is a real failure and must stay visible.
++        var (middleware, logger) = Create(new TaskCanceledException());
++        var context = Context(aborted: false);
++
++        await middleware.Invoke(context);
++
++        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Error);
++        Assert.True(context.Response.Body.Length > 0);
++    }
++
++    [Fact]
++    public async Task OtherException_ClientAborted_StillLogsError()
++    {
++        var (middleware, logger) = Create(new InvalidOperationException("boom"));
++
++        await middleware.Invoke(Context(aborted: true));
++
++        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Error);
++    }
++
++    [Fact]
++    public async Task ResponseStarted_ClientAbort_IsRethrownAsBefore()
++    {
++        var (middleware, _) = Create(new TaskCanceledException());
++        var context = Context(aborted: true);
++        var started = new Mock<Microsoft.AspNetCore.Http.Features.IHttpResponseFeature>();
++        started.SetupGet(f => f.HasStarted).Returns(true);
++        started.SetupProperty(f => f.Headers, new HeaderDictionary());
++        context.Features.Set(started.Object);
++
++        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => middleware.Invoke(context));
++    }
++
++    private sealed class ListLogger : ILogger<ExceptionMiddleware>
++    {
++        public List<(LogLevel Level, string Message)> Entries { get; } = new();
++
++        public IDisposable? BeginScope<TState>(TState state)
++            where TState : notnull => null;
++
++        public bool IsEnabled(LogLevel logLevel) => true;
++
++        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
++            => Entries.Add((logLevel, formatter(state, exception)));
++    }
++}

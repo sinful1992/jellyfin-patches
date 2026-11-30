@@ -100,7 +100,7 @@ say "deriving the assemblies to replace from the patch set"
 # map is a hard failure: it means the build would quietly drop that change.
 DERIVED="$(
   python3 - "$BASE_DEPS" "$REPO_DIR"/patches/*.patch <<'DERIVE'
-import json, re, sys
+import json, os, re, sys
 
 deps_path, patches = sys.argv[1], sys.argv[2:]
 
@@ -125,6 +125,19 @@ for f in sorted(touched):
     if f.startswith("tests/"):
         continue
     proj = f.split("/")[0]
+    if proj == "src":
+        # src/<Group>/<Project>/... or src/<Project>/...: the project is the nearest
+        # directory above the file that holds a .csproj (cwd is the patched worktree).
+        parts = f.split("/")
+        proj = None
+        for i in range(len(parts) - 1, 1, -1):
+            d = "/".join(parts[:i])
+            if os.path.isdir(d) and any(n.endswith(".csproj") for n in os.listdir(d)):
+                proj = parts[i - 1]
+                break
+        if proj is None:
+            unmapped.append(f + " -> no .csproj above it")
+            continue
     dll = proj + ".dll"
     if dll in shipped:
         projects.add(dll)

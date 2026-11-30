@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sinful1992 <sinful1992@gmail.com>
+Date: Mon, 30 Nov 2026 10:22:21 +0000
+Subject: [PATCH] Hide inaccessible playlist items (upstream PR #18569
+ dcd7de2a2f, not yet merged)
+
+---
+ Emby.Server.Implementations/Dto/DtoService.cs | 30 ++++++++++++++++---
+ .../Playlists/PlaylistManager.cs              | 11 +++++--
+ .../Controllers/PlaylistsController.cs        |  8 +++--
+ 3 files changed, 41 insertions(+), 8 deletions(-)
+
+diff --git a/Emby.Server.Implementations/Dto/DtoService.cs b/Emby.Server.Implementations/Dto/DtoService.cs
+index ff4cba3b51..99f4d7b09a 100644
+--- a/Emby.Server.Implementations/Dto/DtoService.cs
++++ b/Emby.Server.Implementations/Dto/DtoService.cs
+@@ -698,15 +698,26 @@ namespace Emby.Server.Implementations.Dto
+             if (item.IsFolder)
+             {
+                 var folder = (Folder)item;
++                var visiblePlaylistItems = item is Playlist playlist
++                    ? playlist.GetManageableItems().Select(i => i.Item2).Where(i => i.IsVisibleStandalone(user)).ToList()
++                    : null;
+ 
+                 if (options.EnableUserData)
+                 {
++                    if (visiblePlaylistItems is not null)
++                    {
++                        userData ??= _userDataRepository.GetUserData(user, item);
++                    }
++
+                     if (userData is not null)
+                     {
+                         // Use pre-fetched user data
+                         dto.UserData = GetUserItemDataDto(userData, item.Id);
+-                        (int Played, int Total)? precomputed = playedCountBatch is not null
+-                            && playedCountBatch.TryGetValue(item.Id, out var counts) ? counts : null;
++                        (int Played, int Total)? precomputed = visiblePlaylistItems is not null
++                            && folder.SupportsUserDataFromChildren
++                            && (folder.SupportsPlayedStatus || options.ContainsField(ItemFields.RecursiveItemCount))
++                            ? GetPlayedAndTotalCount(visiblePlaylistItems, user)
++                            : playedCountBatch is not null && playedCountBatch.TryGetValue(item.Id, out var counts) ? counts : null;
+                         item.FillUserDataDtoValues(dto.UserData, userData, dto, user, options, precomputed);
+                     }
+                     else
+@@ -718,9 +729,13 @@ namespace Emby.Server.Implementations.Dto
+ 
+                 if (!dto.ChildCount.HasValue && item.SourceType == SourceType.Library)
+                 {
+-                    // For these types we can try to optimize and assume these values will be equal
+-                    if (item is MusicAlbum || item is Season || item is Playlist)
++                    if (visiblePlaylistItems is not null)
++                    {
++                        dto.ChildCount = visiblePlaylistItems.Count;
++                    }
++                    else if (item is MusicAlbum || item is Season)
+                     {
++                        // For these types we can try to optimize and assume these values will be equal
+                         if (dto.RecursiveItemCount > 0)
+                         {
+                             dto.ChildCount = dto.RecursiveItemCount;
+@@ -893,6 +908,13 @@ namespace Emby.Server.Implementations.Dto
+                 : folder.GetChildCount(user);
+         }
+ 
++        private (int Played, int Total) GetPlayedAndTotalCount(IReadOnlyList<BaseItem> items, User user)
++        {
++            var userData = _userDataRepository.GetUserDataBatch(items, user);
++            var played = items.Count(i => userData.TryGetValue(i.Id, out var data) && data.Played);
++            return (played, items.Count);
++        }
++
+         private static void SetBookProperties(BaseItemDto dto, Book item)
+         {
+             dto.SeriesName = item.SeriesName;
+diff --git a/Emby.Server.Implementations/Playlists/PlaylistManager.cs b/Emby.Server.Implementations/Playlists/PlaylistManager.cs
+index 8208c85222..dc0b4031b3 100644
+--- a/Emby.Server.Implementations/Playlists/PlaylistManager.cs
++++ b/Emby.Server.Implementations/Playlists/PlaylistManager.cs
+@@ -320,7 +320,7 @@ namespace Emby.Server.Implementations.Playlists
+ 
+             var user = _userManager.GetUserById(callingUserId);
+             var children = playlist.GetManageableItems().ToList();
+-            var accessibleChildren = children.Where(c => c.Item2.IsVisible(user)).ToArray();
++            var accessibleChildren = children.Where(c => c.Item2.IsVisibleStandalone(user)).ToArray();
+ 
+             var oldIndexAll = children.FindIndex(i => string.Equals(entryId, i.Item1.ItemId?.ToString("N", CultureInfo.InvariantCulture), StringComparison.OrdinalIgnoreCase));
+             var oldIndexAccessible = accessibleChildren.FindIndex(i => string.Equals(entryId, i.Item1.ItemId?.ToString("N", CultureInfo.InvariantCulture), StringComparison.OrdinalIgnoreCase));
+@@ -330,9 +330,16 @@ namespace Emby.Server.Implementations.Playlists
+                 return;
+             }
+ 
+-            var newPriorItemIndex = Math.Max(newIndex - 1, 0);
++            var movingDown = oldIndexAccessible >= 0 && newIndex > oldIndexAccessible;
++            var newPriorItemIndex = movingDown ? Math.Min(newIndex, accessibleChildren.Length - 1) : Math.Max(newIndex - 1, 0);
+             var newPriorItemId = accessibleChildren[newPriorItemIndex].Item1.ItemId;
+             var newPriorItemIndexOnAllChildren = children.FindIndex(c => c.Item1.ItemId.Equals(newPriorItemId));
++            if (oldIndexAll >= 0 && oldIndexAll < newPriorItemIndexOnAllChildren)
++            {
++                // Removing the moved item shifts its new prior item down by one.
++                newPriorItemIndexOnAllChildren--;
++            }
++
+             var adjustedNewIndex = DetermineAdjustedIndex(newPriorItemIndexOnAllChildren, newIndex);
+ 
+             var item = playlist.LinkedChildren.FirstOrDefault(i => string.Equals(entryId, i.ItemId?.ToString("N", CultureInfo.InvariantCulture), StringComparison.OrdinalIgnoreCase));
+diff --git a/Jellyfin.Api/Controllers/PlaylistsController.cs b/Jellyfin.Api/Controllers/PlaylistsController.cs
+index 9bfe0f2570..2a2a7f833d 100644
+--- a/Jellyfin.Api/Controllers/PlaylistsController.cs
++++ b/Jellyfin.Api/Controllers/PlaylistsController.cs
+@@ -174,11 +174,15 @@ public class PlaylistsController : BaseJellyfinApiController
+             return NotFound("Playlist not found");
+         }
+ 
++        var user = _userManager.GetUserById(userId);
+         return new PlaylistDto()
+         {
+             Shares = playlist.Shares,
+             OpenAccess = playlist.OpenAccess,
+-            ItemIds = playlist.GetManageableItems().Select(t => t.Item2.Id).ToList()
++            ItemIds = playlist.GetManageableItems()
++                .Where(t => t.Item2.IsVisibleStandalone(user))
++                .Select(t => t.Item2.Id)
++                .ToList()
+         };
+     }
+ 
+@@ -538,7 +542,7 @@ public class PlaylistsController : BaseJellyfinApiController
+         }
+ 
+         var user = _userManager.GetUserById(callingUserId);
+-        var items = playlist.GetManageableItems().Where(i => i.Item2.IsVisible(user)).ToArray();
++        var items = playlist.GetManageableItems().Where(i => i.Item2.IsVisibleStandalone(user)).ToArray();
+         var count = items.Length;
+         if (startIndex.HasValue)
+         {

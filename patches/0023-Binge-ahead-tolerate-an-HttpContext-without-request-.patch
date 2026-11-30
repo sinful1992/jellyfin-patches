@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sinful1992 <sinful1992@gmail.com>
+Date: Sun, 22 Nov 2026 09:54:41 +0000
+Subject: [PATCH] Binge-ahead: tolerate an HttpContext without request services
+
+Upstream #18409's DynamicHlsSegmentTests build a DefaultHttpContext with no
+RequestServices; patch 0012's lookup then threw NullReferenceException.
+
+(cherry picked from commit 372e383798d05a10f6c885ad6888b5b64c21c8f0)
+---
+ Jellyfin.Api/Helpers/StreamingHelpers.cs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/Jellyfin.Api/Helpers/StreamingHelpers.cs b/Jellyfin.Api/Helpers/StreamingHelpers.cs
+index e821fdc041..a7623fbde8 100644
+--- a/Jellyfin.Api/Helpers/StreamingHelpers.cs
++++ b/Jellyfin.Api/Helpers/StreamingHelpers.cs
+@@ -142,7 +142,7 @@ public static class StreamingHelpers
+                 // Binge-ahead: a client whose PlaybackInfo was answered with a prepared copy streams that file.
+                 // These clients send neither a token nor a session id with the stream URL, so the client address is the key.
+                 if (mediaSource is not null
+-                    && httpContext.RequestServices.GetService(typeof(IPreparedMediaStore)) is IPreparedMediaStore preparedMediaStore
++                    && httpContext.RequestServices?.GetService(typeof(IPreparedMediaStore)) is IPreparedMediaStore preparedMediaStore
+                     && preparedMediaStore.GetServing(httpContext.GetNormalizedRemoteIP().ToString(), mediaSource) is { } prepared)
+                 {
+                     mediaSource = prepared;
