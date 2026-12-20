@@ -3,6 +3,13 @@
 Releases of the local Jellyfin fork. Each entry is one built,
 gated and smoke-tested image.
 
+## 12.4-p6 — unreleased (task 272)
+
+One fix, for Dolby Vision on films the server repacks (team repo task272/dv-server.md, USER Yes #19349). Patches 0001-0032 unchanged.
+
+### Fixed
+- A TV that plays only the HDR10 part of a Dolby Vision film no longer gets the Dolby Vision label on a repacked stream. Before, any range type starting with DOVI counted, and the app from upstream PR #6062 lists DOVIWithHDR10/HLG/SDR on every HDR10 TV, so its player would take the H.264 entry and the server would convert the whole film. The label now needs the exact `DOVI` entry, like upstream's own checks (patch 0033, ours). Tests: 22 (9 fail without it).
+
 ## 12.4-p5 — 2026-12-20 (task 271)
 
 Three small fixes, picked in task 271 (team repo task271/server.md, USER Yes #19296). Patches 0001-0029 unchanged.

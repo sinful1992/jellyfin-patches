@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sinful1992 <sinful1992@gmail.com>
+Date: Sun, 20 Dec 2026 20:39:53 +0000
+Subject: [PATCH] Label Dolby Vision in HLS only for clients that list the
+ exact DOVI range type
+
+Patch "Only label Dolby Vision in HLS for clients that declared DOVI support" matched any range type starting with DOVI.
+Jellyfin Android TV from upstream PR #6062 on lists DOVIWithHDR10, DOVIWithHLG and DOVIWithSDR for every HDR10 display,
+because those films play from their base layer; only DOVI itself means a Dolby Vision decoder. With the prefix match
+every such display got SUPPLEMENTAL-CODECS on a copied profile 8 stream, and media3 then picks the same-bandwidth
+H.264 entry: a full re-encode. Now the label needs the exact DOVI entry, the same test the profile 5 variant and
+EncodingHelper already use. Tests: 22, 9 of them fail on the prefix match.
+---
+ Jellyfin.Api/Helpers/DynamicHlsHelper.cs      |   6 +-
+ .../Helpers/DynamicHlsDoviLabelTests.cs       | 160 ++++++++++++++++++
+ 2 files changed, 164 insertions(+), 2 deletions(-)
+ create mode 100644 tests/Jellyfin.Api.Tests/Helpers/DynamicHlsDoviLabelTests.cs
+
+diff --git a/Jellyfin.Api/Helpers/DynamicHlsHelper.cs b/Jellyfin.Api/Helpers/DynamicHlsHelper.cs
+index 62b389f24c..16cddb61b3 100644
+--- a/Jellyfin.Api/Helpers/DynamicHlsHelper.cs
++++ b/Jellyfin.Api/Helpers/DynamicHlsHelper.cs
+@@ -528,7 +528,7 @@ public class DynamicHlsHelper
+     /// <seealso cref="GetPlaylistVideoCodecs(StreamState, string, int)"/>
+     /// <param name="builder">StringBuilder to append the field to.</param>
+     /// <param name="state">StreamState of the current stream.</param>
+-    private void AppendPlaylistSupplementalCodecsField(StringBuilder builder, StreamState state)
++    internal void AppendPlaylistSupplementalCodecsField(StringBuilder builder, StreamState state)
+     {
+         // HDR dynamic metadata currently cannot exist when transcoding
+         if (!EncodingHelper.IsCopyCodec(state.OutputVideoCodec))
+@@ -541,8 +541,10 @@ public class DynamicHlsHelper
+             // Only label Dovi for clients that explicitly declared DOVI support, same rule as the P5 variant above.
+             // ExoPlayer parses the tag as video/dolby-vision, may only reach it through a decoder fallback, and then
+             // picks the same-BANDWIDTH H.264 SDR entrance instead: a full re-encode of a stream it could have copied.
++            // The exact DOVI entry is the client's Dolby Vision declaration. DOVIWithHDR10, DOVIWithHLG and DOVIWithSDR
++            // only say the base layer plays, and HDR10-only clients list them too.
+             if (state.GetRequestedRangeTypes(state.VideoStream.Codec)
+-                .Any(rangeType => rangeType.StartsWith("DOVI", StringComparison.OrdinalIgnoreCase)))
++                .Contains(VideoRangeType.DOVI.ToString(), StringComparison.OrdinalIgnoreCase))
+             {
+                 AppendDvString();
+             }
+diff --git a/tests/Jellyfin.Api.Tests/Helpers/DynamicHlsDoviLabelTests.cs b/tests/Jellyfin.Api.Tests/Helpers/DynamicHlsDoviLabelTests.cs
+new file mode 100644
+index 0000000000..66cc5c79bf
+--- /dev/null
++++ b/tests/Jellyfin.Api.Tests/Helpers/DynamicHlsDoviLabelTests.cs
+@@ -0,0 +1,160 @@
++using System.Text;
++using Jellyfin.Api.Helpers;
++using Jellyfin.Data.Enums;
++using MediaBrowser.Common.Configuration;
++using MediaBrowser.Controller.Configuration;
++using MediaBrowser.Controller.IO;
++using MediaBrowser.Controller.Library;
++using MediaBrowser.Controller.MediaEncoding;
++using MediaBrowser.Controller.Streaming;
++using MediaBrowser.Controller.Trickplay;
++using MediaBrowser.Model.Entities;
++using Microsoft.AspNetCore.Http;
++using Microsoft.Extensions.Configuration;
++using Microsoft.Extensions.Logging.Abstractions;
++using Moq;
++using Xunit;
++
++namespace Jellyfin.Api.Tests.Helpers;
++
++/// <summary>
++/// The Dolby Vision SUPPLEMENTAL-CODECS label on a copied video variant. Only a client that sends the exact
++/// DOVI range type gets it: the DOVIWith* types only say that the base layer plays.
++/// </summary>
++public class DynamicHlsDoviLabelTests
++{
++    // Jellyfin Android TV with upstream PR #6062 on a Dolby Vision display (HEVC list).
++    private const string DoviDisplay = "SDR|HDR10|HDR10Plus|HLG|DOVI|DOVIWithHDR10|DOVIWithHLG|DOVIWithSDR|DOVIWithEL|DOVIWithHDR10Plus|DOVIWithELHDR10Plus";
++
++    // The same app on an HDR10-only display: DOVI itself is left out, the base-layer types stay.
++    private const string Hdr10Display = "SDR|HDR10|HDR10Plus|HLG|DOVIWithHDR10|DOVIWithHLG|DOVIWithSDR";
++
++    private const string Label = ",SUPPLEMENTAL-CODECS=\"dvh1.08.06/db1p\"";
++
++    private static DynamicHlsHelper CreateHelper()
++    {
++        var mediaEncoder = new Mock<IMediaEncoder>();
++        var encodingHelper = new EncodingHelper(
++            Mock.Of<IApplicationPaths>(),
++            mediaEncoder.Object,
++            Mock.Of<ISubtitleEncoder>(),
++            Mock.Of<IConfiguration>(),
++            Mock.Of<MediaBrowser.Common.Configuration.IConfigurationManager>(),
++            Mock.Of<IPathManager>());
++
++        return new DynamicHlsHelper(
++            Mock.Of<ILibraryManager>(),
++            Mock.Of<IUserManager>(),
++            Mock.Of<IMediaSourceManager>(),
++            Mock.Of<IServerConfigurationManager>(),
++            mediaEncoder.Object,
++            Mock.Of<ITranscodeManager>(),
++            Mock.Of<MediaBrowser.Common.Net.INetworkManager>(),
++            NullLogger<DynamicHlsHelper>.Instance,
++            Mock.Of<IHttpContextAccessor>(),
++            encodingHelper,
++            Mock.Of<ITrickplayManager>());
++    }
++
++    // Profile 8.1 HEVC, level 6: VideoRangeType DOVIWithHDR10, like Kung Fu Panda 2.
++    private static MediaStream Profile81() => new()
++    {
++        Type = MediaStreamType.Video,
++        Codec = "hevc",
++        DvProfile = 8,
++        DvLevel = 6,
++        RpuPresentFlag = 1,
++        BlPresentFlag = 1,
++        DvBlSignalCompatibilityId = 1,
++        ColorSpace = "bt2020nc",
++        ColorTransfer = "smpte2084",
++        ColorPrimaries = "bt2020",
++    };
++
++    private static string Supplemental(string? option, string? value, string outputCodec = "copy", string? globalRangeType = null, MediaStream? stream = null)
++    {
++        var request = new BaseEncodingJobOptions { VideoRangeType = globalRangeType };
++        if (option is not null && value is not null)
++        {
++            request.StreamOptions[option] = value;
++        }
++
++        var state = new StreamState(Mock.Of<IMediaSourceManager>(), TranscodingJobType.Hls, Mock.Of<ITranscodeManager>())
++        {
++            VideoStream = stream ?? Profile81(),
++            OutputVideoCodec = outputCodec,
++            BaseRequest = request,
++        };
++
++        var builder = new StringBuilder();
++        CreateHelper().AppendPlaylistSupplementalCodecsField(builder, state);
++        return builder.ToString();
++    }
++
++    [Fact]
++    public void Profile81_IsDoviWithHdr10()
++        => Assert.Equal(VideoRangeType.DOVIWithHDR10, Profile81().VideoRangeType);
++
++    [Fact]
++    public void DoviDisplay_GetsLabel()
++        => Assert.Equal(Label, Supplemental("hevc-rangetype", DoviDisplay));
++
++    [Fact]
++    public void Hdr10Display_GetsNoLabel()
++        => Assert.Equal(string.Empty, Supplemental("hevc-rangetype", Hdr10Display));
++
++    [Theory]
++    [InlineData("DOVIWithHDR10")]
++    [InlineData("DOVIWithSDR")]
++    [InlineData("DOVIWithHLG")]
++    [InlineData("DOVIWithEL")]
++    [InlineData("DOVIInvalid")]
++    [InlineData("DOVIWithHDR10|DOVIWithHDR10Plus|DOVIWithELHDR10Plus")]
++    [InlineData("HDR10|DOVIX")]
++    [InlineData("HDR10|DOV")]
++    public void OnlyDoviVariants_GetNoLabel(string rangeTypes)
++        => Assert.Equal(string.Empty, Supplemental("hevc-rangetype", rangeTypes));
++
++    [Theory]
++    [InlineData("DOVI")]
++    [InlineData("dovi")]
++    [InlineData("HDR10|DOVI")]
++    [InlineData("HDR10,DOVI")]
++    public void ExactDovi_GetsLabel(string rangeTypes)
++        => Assert.Equal(Label, Supplemental("hevc-rangetype", rangeTypes));
++
++    [Fact]
++    public void NoRangeTypes_GetsNoLabel()
++        => Assert.Equal(string.Empty, Supplemental(null, null));
++
++    [Fact]
++    public void DoviForAnotherCodecOnly_GetsNoLabel()
++        => Assert.Equal(string.Empty, Supplemental("h264-rangetype", "DOVI"));
++
++    [Fact]
++    public void UnqualifiedRangeTypeOption_Counts()
++        => Assert.Equal(Label, Supplemental("rangetype", "HDR10|DOVI"));
++
++    [Fact]
++    public void GlobalRangeType_Counts()
++        => Assert.Equal(Label, Supplemental(null, null, globalRangeType: "DOVI"));
++
++    [Fact]
++    public void GlobalRangeTypeWithoutDovi_WinsOverCodecOption()
++        => Assert.Equal(string.Empty, Supplemental("hevc-rangetype", "DOVI", globalRangeType: Hdr10Display));
++
++    [Fact]
++    public void TranscodedVideo_GetsNoLabel()
++        => Assert.Equal(string.Empty, Supplemental("hevc-rangetype", DoviDisplay, outputCodec: "h264"));
++
++    [Fact]
++    public void Hdr10Stream_WithoutDovi_GetsNoDoviLabel()
++    {
++        var stream = Profile81();
++        stream.DvProfile = null;
++        stream.RpuPresentFlag = null;
++        stream.BlPresentFlag = null;
++        stream.DvBlSignalCompatibilityId = null;
++        Assert.DoesNotContain("dvh1", Supplemental("hevc-rangetype", DoviDisplay, stream: stream), System.StringComparison.Ordinal);
++    }
++}
