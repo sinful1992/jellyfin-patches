@@ -3,7 +3,7 @@
 Releases of the local Jellyfin fork. Each entry is one built,
 gated and smoke-tested image.
 
-## 12.4-p5 — unreleased (task 271)
+## 12.4-p5 — 2026-12-20 (task 271)
 
 Three small fixes, picked in task 271 (team repo task271/server.md, USER Yes #19296). Patches 0001-0029 unchanged.
 
@@ -14,7 +14,9 @@ Three small fixes, picked in task 271 (team repo task271/server.md, USER Yes #19
 
 Checks on v12.4 + 0001-0032: Api.Tests 222/222, Controller.Tests 254/254, MediaEncoding.Tests 109/110 (1 skipped upstream), Server.Implementations.Tests 1105/1117 (12 skipped upstream), Server.Integration.Tests 129/132 (3 skipped upstream).
 
-Image `jellyfin-patched:12.4-p5` (0acabd660cd4) built from 917dda3: smoke test passed, all 101 shared assembly versions match the base, the same 6 DLLs replaced as in p4. `tools/runtime-test-p5.py <image> <port>` run on p4 and p5 in throwaway containers: first fMP4 audio time -2048 -> 0 with the video moved by the same 43 ms, MPEG-TS and later start points unchanged; the three write-test files refresh the library on p4 and not on p5, another .txt file still does; speed test 3000000 -> 4194304 on p4, 3000000 on p5. Not deployed. No DB change, so rollback is p4.
+Image `jellyfin-patched:12.4-p5` (0acabd660cd4) built from 917dda3: smoke test passed, all 101 shared assembly versions match the base, the same 6 DLLs replaced as in p4. `tools/runtime-test-p5.py <image> <port>` run on p4 and p5 in throwaway containers: first fMP4 audio time -2048 -> 0 with the video moved by the same 43 ms, MPEG-TS and later start points unchanged; the three write-test files refresh the library on p4 and not on p5, another .txt file still does; speed test 3000000 -> 4194304 on p4, 3000000 on p5.
+
+Deployed 2026-12-20 16:37 UTC (USER Yes #19304, ada review agree #19301). Start 13.5 s, 0 [ERR]. On the live server: speed test exact; a DTS film and an E-AC3 film with sound converted to AAC started in 1.7 s or less as fMP4 and as MPEG-TS, first fMP4 times all zero or above. Rollback: `image: jellyfin-patched:12.4-p4` in ~/media/docker-compose.yml (backup .bak-p4-task271), same `up -d --no-deps jellyfin`; p5 has no DB change.
 
 ## 12.4-p4 — 2026-11-30 (task 208)
 
