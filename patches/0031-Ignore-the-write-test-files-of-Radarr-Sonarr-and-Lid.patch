@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sinful1992 <sinful1992@gmail.com>
+Date: Sun, 20 Dec 2026 15:50:01 +0000
+Subject: [PATCH] Ignore the write-test files of Radarr, Sonarr and Lidarr
+
+Their health check writes and deletes <name>_write_test.txt in each library folder, every 6 hours by default. The real-time monitor answered each one with a refresh of the whole library.
+---
+ Emby.Server.Implementations/Library/IgnorePatterns.cs     | 6 ++++++
+ .../Library/IgnorePatternsTests.cs                        | 8 ++++++++
+ 2 files changed, 14 insertions(+)
+
+diff --git a/Emby.Server.Implementations/Library/IgnorePatterns.cs b/Emby.Server.Implementations/Library/IgnorePatterns.cs
+index 197ec42c50..cfb7a182a9 100644
+--- a/Emby.Server.Implementations/Library/IgnorePatterns.cs
++++ b/Emby.Server.Implementations/Library/IgnorePatterns.cs
+@@ -109,6 +109,12 @@ namespace Emby.Server.Implementations.Library
+             // thumbs.db
+             "**/thumbs.db",
+ 
++            // Radarr, Sonarr and Lidarr write and delete these in every library folder during their health check (every
++            // 6 hours by default). Without this, each check makes the real-time monitor refresh the whole library.
++            "**/radarr_write_test.txt",
++            "**/sonarr_write_test.txt",
++            "**/lidarr_write_test.txt",
++
+             // bts sync files
+             "**/*.bts",
+             "**/*.sync",
+diff --git a/tests/Jellyfin.Server.Implementations.Tests/Library/IgnorePatternsTests.cs b/tests/Jellyfin.Server.Implementations.Tests/Library/IgnorePatternsTests.cs
+index 07061cfc77..340d52632e 100644
+--- a/tests/Jellyfin.Server.Implementations.Tests/Library/IgnorePatternsTests.cs
++++ b/tests/Jellyfin.Server.Implementations.Tests/Library/IgnorePatternsTests.cs
+@@ -32,6 +32,14 @@ namespace Jellyfin.Server.Implementations.Tests.Library
+         [InlineData("/media/music/Foo B.A.R", false)]
+         [InlineData("/media/music/Foo B.A.R.", false)]
+         [InlineData("/movies/.zfs/snapshot/AutoM-2023-09", true)]
++        [InlineData("/data/movies2/radarr_write_test.txt", true)]
++        [InlineData("/data/tv2/sonarr_write_test.txt", true)]
++        [InlineData("/data/music/lidarr_write_test.txt", true)]
++        [InlineData("radarr_write_test.txt", true)]
++        [InlineData("/data/movies2/radarr_write_test.mkv", false)]
++        [InlineData("/data/movies2/my_radarr_write_test.txt", false)]
++        [InlineData("/data/movies2/radarr_write_test.txt/film.mkv", false)]
++        [InlineData("/data/movies2/Film (2020)/notes.txt", false)]
+         public void PathIgnored(string path, bool expected)
+         {
+             Assert.Equal(expected, IgnorePatterns.ShouldIgnore(path));

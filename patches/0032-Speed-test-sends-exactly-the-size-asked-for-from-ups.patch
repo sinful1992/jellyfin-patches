@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sinful1992 <sinful1992@gmail.com>
+Date: Sun, 20 Dec 2026 15:50:01 +0000
+Subject: [PATCH] Speed test sends exactly the size asked for (from upstream
+ #18285)
+
+The buffer came from ArrayPool: up to twice the size asked for, and returned to the pool before it was sent. Only this part of upstream c431334b99 is taken.
+---
+ .../Controllers/MediaInfoController.cs        | 15 +++------
+ .../MediaInfoControllerBitrateTests.cs        | 31 +++++++++++++++++++
+ .../Controllers/MediaInfoControllerTests.cs   |  2 +-
+ 3 files changed, 36 insertions(+), 12 deletions(-)
+ create mode 100644 tests/Jellyfin.Api.Tests/Controllers/MediaInfoControllerBitrateTests.cs
+
+diff --git a/Jellyfin.Api/Controllers/MediaInfoController.cs b/Jellyfin.Api/Controllers/MediaInfoController.cs
+index b06777b00b..f7dc15ae14 100644
+--- a/Jellyfin.Api/Controllers/MediaInfoController.cs
++++ b/Jellyfin.Api/Controllers/MediaInfoController.cs
+@@ -1,5 +1,4 @@
+ using System;
+-using System.Buffers;
+ using System.ComponentModel.DataAnnotations;
+ using System.Globalization;
+ using System.Linq;
+@@ -346,16 +345,10 @@ public class MediaInfoController : BaseJellyfinApiController
+     [ProducesFile(MediaTypeNames.Application.Octet)]
+     public ActionResult GetBitrateTestBytes([FromQuery][Range(1, 100_000_000, ErrorMessage = "The requested size must be greater than or equal to {1} and less than or equal to {2}")] int size = 102400)
+     {
+-        byte[] buffer = ArrayPool<byte>.Shared.Rent(size);
+-        try
+-        {
+-            Random.Shared.NextBytes(buffer);
+-            return File(buffer, MediaTypeNames.Application.Octet);
+-        }
+-        finally
+-        {
+-            ArrayPool<byte>.Shared.Return(buffer);
+-        }
++        // Not from ArrayPool: a rented array is larger than asked, and it would be back in the pool before it is sent.
++        byte[] buffer = new byte[size];
++        Random.Shared.NextBytes(buffer);
++        return File(buffer, MediaTypeNames.Application.Octet);
+     }
+ 
+     /// <summary>
+diff --git a/tests/Jellyfin.Api.Tests/Controllers/MediaInfoControllerBitrateTests.cs b/tests/Jellyfin.Api.Tests/Controllers/MediaInfoControllerBitrateTests.cs
+new file mode 100644
+index 0000000000..08ad9cba8a
+--- /dev/null
++++ b/tests/Jellyfin.Api.Tests/Controllers/MediaInfoControllerBitrateTests.cs
+@@ -0,0 +1,31 @@
++using Jellyfin.Api.Controllers;
++using Microsoft.AspNetCore.Mvc;
++using Xunit;
++
++namespace Jellyfin.Api.Tests.Controllers;
++
++/// <summary>
++/// The speed test sends exactly the number of bytes asked for, from memory nothing else can write to (upstream #18285).
++/// </summary>
++public class MediaInfoControllerBitrateTests
++{
++    [Theory]
++    [InlineData(1)]
++    [InlineData(102400)]
++    [InlineData(500000)]
++    [InlineData(1000000)]
++    [InlineData(3000000)]
++    public void BitrateTest_SendsTheSizeAskedFor(int size)
++        => Assert.Equal(size, Bytes(size).Length);
++
++    [Fact]
++    public void BitrateTest_TwoResultsDoNotShareMemory()
++        => Assert.NotSame(Bytes(500000), Bytes(500000));
++
++    private static byte[] Bytes(int size)
++    {
++        // The action uses none of the services.
++        var controller = new MediaInfoController(null!, null!, null!, null!, null!, null!, null!);
++        return Assert.IsType<FileContentResult>(controller.GetBitrateTestBytes(size)).FileContents;
++    }
++}
+diff --git a/tests/Jellyfin.Server.Integration.Tests/Controllers/MediaInfoControllerTests.cs b/tests/Jellyfin.Server.Integration.Tests/Controllers/MediaInfoControllerTests.cs
+index 194566bbf0..6839ba73d8 100644
+--- a/tests/Jellyfin.Server.Integration.Tests/Controllers/MediaInfoControllerTests.cs
++++ b/tests/Jellyfin.Server.Integration.Tests/Controllers/MediaInfoControllerTests.cs
+@@ -41,7 +41,7 @@ namespace Jellyfin.Server.Integration.Tests.Controllers
+             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+             Assert.Equal(MediaTypeNames.Application.Octet, response.Content.Headers.ContentType?.MediaType);
+             Assert.NotNull(response.Content.Headers.ContentLength);
+-            Assert.InRange(response.Content.Headers.ContentLength!.Value, size, long.MaxValue);
++            Assert.Equal(size, response.Content.Headers.ContentLength!.Value);
+         }
+ 
+         [Theory]
