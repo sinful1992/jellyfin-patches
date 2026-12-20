@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sinful1992 <sinful1992@gmail.com>
+Date: Sun, 20 Dec 2026 21:49:29 +0000
+Subject: [PATCH] Leave out the H.264 SDR entrance next to a variant labelled
+ Dolby Vision
+
+Fallback for task 272 if media3 1.11.1 on a Dolby Vision TV still picks the same-bandwidth H.264 entry over the copied
+variant labelled dvh1 (seen on hero.31, 1 Oct). Only for a client that listed the exact DOVI range type and a copied
+profile 8/10 stream with an HDR10 or HLG base layer; every other request keeps the entrance.
+---
+ Jellyfin.Api/Helpers/DynamicHlsHelper.cs      | 23 ++++++++++++++++++-
+ .../Helpers/DynamicHlsDoviLabelTests.cs       | 21 +++++++++++++++--
+ 2 files changed, 41 insertions(+), 3 deletions(-)
+
+diff --git a/Jellyfin.Api/Helpers/DynamicHlsHelper.cs b/Jellyfin.Api/Helpers/DynamicHlsHelper.cs
+index 16cddb61b3..ac46e36b3f 100644
+--- a/Jellyfin.Api/Helpers/DynamicHlsHelper.cs
++++ b/Jellyfin.Api/Helpers/DynamicHlsHelper.cs
+@@ -268,8 +268,11 @@ public class DynamicHlsHelper
+             }
+ 
+             // Provide H.264 SDR entrance for backward compatibility.
++            // Not next to a variant labelled Dolby Vision: the client listed DOVI, and media3 (1.11) may rank that
++            // variant below an SDR one at the same BANDWIDTH and pick it, a full re-encode of a stream it can play.
+             if (EncodingHelper.IsCopyCodec(state.OutputVideoCodec)
+-                && state.VideoStream.VideoRange == VideoRange.HDR)
++                && state.VideoStream.VideoRange == VideoRange.HDR
++                && !IsDoviLabelled(state))
+             {
+                 // Force H.264 and disable video stream copy.
+                 state.OutputVideoCodec = "h264";
+@@ -520,6 +523,24 @@ public class DynamicHlsHelper
+         }
+     }
+ 
++    /// <summary>
++    /// Whether the copied video variant is labelled Dolby Vision (SUPPLEMENTAL-CODECS): a Dolby Vision stream with a
++    /// compatible base layer, its metadata kept, for a client that listed the exact DOVI range type.
++    /// </summary>
++    /// <param name="state">StreamState of the current stream.</param>
++    /// <returns>True when the label is written.</returns>
++    internal bool IsDoviLabelled(StreamState state)
++    {
++        return EncodingHelper.IsCopyCodec(state.OutputVideoCodec)
++            && EncodingHelper.IsDovi(state.VideoStream)
++            && !_encodingHelper.IsDoviRemoved(state)
++            && state.VideoStream.DvProfile.HasValue
++            && state.VideoStream.DvLevel.HasValue
++            && state.VideoStream.VideoRangeType is VideoRangeType.DOVIWithHDR10 or VideoRangeType.DOVIWithHLG or VideoRangeType.DOVIWithHDR10Plus
++            && state.GetRequestedRangeTypes(state.VideoStream.Codec)
++                .Contains(VideoRangeType.DOVI.ToString(), StringComparison.OrdinalIgnoreCase);
++    }
++
+     /// <summary>
+     /// Appends a SUPPLEMENTAL-CODECS field containing formatted strings of
+     /// the active streams output Dolby Vision Videos.
+diff --git a/tests/Jellyfin.Api.Tests/Helpers/DynamicHlsDoviLabelTests.cs b/tests/Jellyfin.Api.Tests/Helpers/DynamicHlsDoviLabelTests.cs
+index 66cc5c79bf..1023f87fd5 100644
+--- a/tests/Jellyfin.Api.Tests/Helpers/DynamicHlsDoviLabelTests.cs
++++ b/tests/Jellyfin.Api.Tests/Helpers/DynamicHlsDoviLabelTests.cs
+@@ -86,9 +86,14 @@ public class DynamicHlsDoviLabelTests
+             BaseRequest = request,
+         };
+ 
++        var helper = CreateHelper();
+         var builder = new StringBuilder();
+-        CreateHelper().AppendPlaylistSupplementalCodecsField(builder, state);
+-        return builder.ToString();
++        helper.AppendPlaylistSupplementalCodecsField(builder, state);
++        var label = builder.ToString();
++
++        // The H.264 SDR entrance is left out exactly when the Dolby Vision label is written.
++        Assert.Equal(label.Contains("dvh1", System.StringComparison.Ordinal), helper.IsDoviLabelled(state));
++        return label;
+     }
+ 
+     [Fact]
+@@ -157,4 +162,16 @@ public class DynamicHlsDoviLabelTests
+         stream.DvBlSignalCompatibilityId = null;
+         Assert.DoesNotContain("dvh1", Supplemental("hevc-rangetype", DoviDisplay, stream: stream), System.StringComparison.Ordinal);
+     }
++
++    [Theory]
++    [InlineData(5, 0, "DOVI")] // profile 5: no base layer, the spec dvh1 variant is written instead, H.264 stays
++    [InlineData(8, 2, "DOVIWithSDR")] // SDR base layer: never labelled
++    public void NoSupplementalLabel_KeepsH264(int profile, int compat, string expectedRange)
++    {
++        var stream = Profile81();
++        stream.DvProfile = profile;
++        stream.DvBlSignalCompatibilityId = compat;
++        Assert.Equal(expectedRange, stream.VideoRangeType.ToString());
++        Assert.Equal(string.Empty, Supplemental("hevc-rangetype", DoviDisplay, stream: stream));
++    }
+ }
