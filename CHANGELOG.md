@@ -3,7 +3,7 @@
 Releases of the local Jellyfin fork. Each entry is one built,
 gated and smoke-tested image.
 
-## 12.4-p6 — unreleased (task 272)
+## 12.4-p6 — 2026-12-20 (task 272), live 23:47 UTC
 
 One fix, for Dolby Vision on films the server repacks (team repo task272/dv-server.md, USER Yes #19349). Patches 0001-0032 unchanged.
 
