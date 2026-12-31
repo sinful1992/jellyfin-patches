@@ -48,7 +48,11 @@ try:
     c=req("GET","/System/Configuration"); c["LibraryMonitorDelay"]=3; req("POST","/System/Configuration",c)
     for s in (500000,3000000): print(img,"speed test",s,"->",len(req("GET",f"/Playback/BitrateTest?size={s}",raw=True)))
     req("POST","/Library/VirtualFolders?name=Films&collectionType=movies&refreshLibrary=true",{"LibraryOptions":{"EnableRealtimeMonitor":True,"PathInfos":[{"Path":"/data/movies"}]}})
-    it=wait(lambda:req("GET","/Items?recursive=true&includeItemTypes=Movie&fields=MediaSources")["Items"],60,"film")[0]["Id"]
+    def film():
+        items=req("GET","/Items?recursive=true&includeItemTypes=Movie&fields=MediaSources")["Items"]
+        if not items: req("POST","/Library/Refresh"); time.sleep(5)  # the first scan can run before the folder is seen
+        return items
+    it=wait(film,120,"film")[0]["Id"]
     wait(lambda:req("GET",f"/Items/{it}")["MediaStreams"],30,"streams"); time.sleep(8)
     if "-v" in sys.argv: print(logs()[-1500:])
     # write-test file as Radarr makes it: create, write, delete

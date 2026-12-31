@@ -3,6 +3,24 @@
 Releases of the local Jellyfin fork. Each entry is one built,
 gated and smoke-tested image.
 
+## 12.4-p7 — 2026-12-31 (task 293)
+
+Two fixes and a newer base image, picked in task 293 (team repo task293/server.md). Patches 0001-0033 unchanged.
+
+### Fixed
+- A player that vanishes without a stop no longer brings back an old position or watched mark. The server ends such a session 5 to 10 minutes after its last report, and used to save that report's position again, over anything done since: played further on another device, or marked as watched or unwatched. Every progress report already saves its position, so an idle stop now only ends the session and still sends the stop event (patch 0034, ours; upstream PR #18998 works on the same fault). Tests: 6 (4 fail without it).
+- A conversion that cannot start (file missing or storage away for a moment) no longer leaves its request open for ever, which made every later request of the same play session wait without an answer (patch 0035, upstream PR #19075, not merged upstream yet). Tests: 2 (both fail without it).
+
+### Changed
+- Base image `12.4ubu2604-ls66` instead of ls57: jellyfin-ffmpeg 8.1.4 instead of 8.1.3, plus Ubuntu package updates. Jellyfin itself, the web client and all 415 DLLs are identical in both.
+
+Checks on v12.4 + 0001-0035: Api.Tests 246/246, Controller.Tests 254/254, MediaEncoding.Tests 109/110 (1 skipped upstream), Server.Implementations.Tests 1111/1123 (12 skipped upstream), Server.Integration.Tests 129/132 (3 skipped upstream).
+
+Image `jellyfin-patched:12.4-p7` (8b562f326b53): smoke test passed, the same 6 DLLs replaced as in p6. `tools/runtime-test-p7.py <image> <port> <failedstart|idle>` on p6 and p7 in throwaway containers:
+- failedstart: with the file away both answer HTTP 500; the retry, and a request with the file back, get no answer in 25 s on p6 and an answer in 0.3 s or less on p7.
+- idle (sessions ended after 602 s): p6 changed 4 of 6 films (marked watched, marked unwatched, played on elsewhere, and one with only a start report, which became watched); p7 changed none. A normal stop is saved on both, and both log all 8 stops.
+- `runtime-test-p5.py` and `runtime-test-p6.py` give the p5 and p6 results on p7. H.264 conversion on the Intel GPU works as before.
+
 ## 12.4-p6 — 2026-12-20 (task 272), live 23:47 UTC
 
 One fix, for Dolby Vision on films the server repacks (team repo task272/dv-server.md, USER Yes #19349). Patches 0001-0032 unchanged.

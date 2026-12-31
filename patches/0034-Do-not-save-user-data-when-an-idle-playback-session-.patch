@@ -1,0 +1,266 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sinful1992 <sinful1992@gmail.com>
+Date: Thu, 31 Dec 2026 11:07:26 +0000
+Subject: [PATCH] Do not save user data when an idle playback session is
+ stopped
+
+A player that vanishes is stopped 5 to 10 minutes after its last report, and the stop saved that report's
+position again. By then the user may have played further on another device, or marked the item as watched or
+unwatched, and the old position came back. Every progress report already saves its position, so an idle stop
+now only ends the session and sends the stop event.
+
+Upstream PR #18998 compares the last played date instead, which marking as watched without a date and marking
+as unwatched do not move forward.
+---
+ .../Session/SessionManager.cs                 |  26 ++-
+ .../SessionManager/IdlePlaybackTests.cs       | 152 ++++++++++++++++++
+ 2 files changed, 174 insertions(+), 4 deletions(-)
+
+diff --git a/Emby.Server.Implementations/Session/SessionManager.cs b/Emby.Server.Implementations/Session/SessionManager.cs
+index 91401eea6b..b305b86e2e 100644
+--- a/Emby.Server.Implementations/Session/SessionManager.cs
++++ b/Emby.Server.Implementations/Session/SessionManager.cs
+@@ -652,14 +652,16 @@ namespace Emby.Server.Implementations.Session
+ 
+                     try
+                     {
+-                        await OnPlaybackStopped(new PlaybackStopInfo
++                        var stopInfo = new PlaybackStopInfo
+                         {
+                             Item = session.NowPlayingItem,
+                             ItemId = session.NowPlayingItem is null ? Guid.Empty : session.NowPlayingItem.Id,
+                             SessionId = session.Id,
+                             MediaSourceId = session.PlayState?.MediaSourceId,
+                             PositionTicks = session.LastPlaybackCheckInPositionTicks
+-                        }).ConfigureAwait(false);
++                        };
++
++                        await OnPlaybackStopped(stopInfo, true).ConfigureAwait(false);
+                     }
+                     catch (Exception ex)
+                     {
+@@ -1061,7 +1063,10 @@ namespace Emby.Server.Implementations.Session
+         /// <returns>Task.</returns>
+         /// <exception cref="ArgumentNullException"><c>info</c> is <c>null</c>.</exception>
+         /// <exception cref="ArgumentOutOfRangeException"><c>info.PositionTicks</c> is <c>null</c> or negative.</exception>
+-        public async Task OnPlaybackStopped(PlaybackStopInfo info)
++        public Task OnPlaybackStopped(PlaybackStopInfo info)
++            => OnPlaybackStopped(info, false);
++
++        private async Task OnPlaybackStopped(PlaybackStopInfo info, bool isIdle)
+         {
+             CheckDisposed();
+ 
+@@ -1144,7 +1149,9 @@ namespace Emby.Server.Implementations.Session
+                 var progressItem = GetProgressItem(libraryItem, info.MediaSourceId);
+                 foreach (var user in users)
+                 {
+-                    playedToCompletion = OnPlaybackStopped(user, progressItem, info.PositionTicks, info.Failed);
++                    playedToCompletion = isIdle
++                        ? IsPlayedToCompletion(progressItem, info.PositionTicks)
++                        : OnPlaybackStopped(user, progressItem, info.PositionTicks, info.Failed);
+                 }
+             }
+ 
+@@ -1173,6 +1180,17 @@ namespace Emby.Server.Implementations.Session
+             EventHelper.QueueEventIfNotNull(PlaybackStopped, this, eventArgs, _logger);
+         }
+ 
++        /// <summary>
++        /// Tells whether an idle session had reached the end of its item, without saving anything.
++        /// Every progress report already saved its position, and the user data may have changed since the last one:
++        /// played further on another device, or marked as watched or unwatched.
++        /// </summary>
++        /// <param name="item">The item.</param>
++        /// <param name="positionTicks">The last position the client reported.</param>
++        /// <returns><c>true</c> if the reported position counts as played to completion.</returns>
++        private bool IsPlayedToCompletion(BaseItem item, long? positionTicks)
++            => positionTicks.HasValue && _userDataManager.UpdatePlayState(item, new UserItemData { Key = string.Empty }, positionTicks.Value);
++
+         private bool OnPlaybackStopped(User user, BaseItem item, long? positionTicks, bool playbackFailed)
+         {
+             if (playbackFailed)
+diff --git a/tests/Jellyfin.Server.Implementations.Tests/SessionManager/IdlePlaybackTests.cs b/tests/Jellyfin.Server.Implementations.Tests/SessionManager/IdlePlaybackTests.cs
+index 7722707cbe..d4b5ea0ed2 100644
+--- a/tests/Jellyfin.Server.Implementations.Tests/SessionManager/IdlePlaybackTests.cs
++++ b/tests/Jellyfin.Server.Implementations.Tests/SessionManager/IdlePlaybackTests.cs
+@@ -1,15 +1,21 @@
+ using System;
+ using System.Reflection;
++using System.Threading;
+ using System.Threading.Tasks;
++using Jellyfin.Database.Implementations.Entities;
+ using MediaBrowser.Controller;
+ using MediaBrowser.Controller.Configuration;
+ using MediaBrowser.Controller.Devices;
+ using MediaBrowser.Controller.Drawing;
+ using MediaBrowser.Controller.Dto;
++using MediaBrowser.Controller.Entities;
++using MediaBrowser.Controller.Entities.Movies;
+ using MediaBrowser.Controller.Events;
+ using MediaBrowser.Controller.Library;
+ using MediaBrowser.Controller.Session;
++using MediaBrowser.Model.Configuration;
+ using MediaBrowser.Model.Dto;
++using MediaBrowser.Model.Entities;
+ using MediaBrowser.Model.Session;
+ using Microsoft.Extensions.Hosting;
+ using Microsoft.Extensions.Logging.Abstractions;
+@@ -18,6 +24,7 @@ using Xunit;
+ 
+ namespace Jellyfin.Server.Implementations.Tests.SessionManager;
+ 
++[Collection("LibraryManagerTests")]
+ public class IdlePlaybackTests
+ {
+     [Theory]
+@@ -77,4 +84,149 @@ public class IdlePlaybackTests
+ 
+         Assert.Equal(expectedPositionTicks, stoppedPositionTicks);
+     }
++
++    /// <summary>
++    /// The last report before a player vanishes is saved when it arrives. An idle stop comes up to ten minutes later and must
++    /// not write it again over what another device or the user did to the item in the meantime.
++    /// </summary>
++    /// <param name="hasProgress">Whether a progress report followed the start report.</param>
++    /// <param name="positionTicks">The last position the client reported.</param>
++    /// <param name="expectedCompleted">Whether the stop event should say the item was finished.</param>
++    /// <returns>A task.</returns>
++    [Theory]
++    [InlineData(true, 30 * TimeSpan.TicksPerMinute, false)]
++    [InlineData(true, 59 * TimeSpan.TicksPerMinute, true)]
++    [InlineData(false, 0L, false)]
++    [InlineData(false, null, false)]
++    public async Task CheckForIdlePlayback_EndsSessionWithoutSavingUserData(bool hasProgress, long? positionTicks, bool expectedCompleted)
++    {
++        await using var context = await PlayingContext.Create(hasProgress, positionTicks);
++        context.UserData.Invocations.Clear();
++
++        InvokeIdleCheck(context.Manager);
++        var stopped = await context.Stopped.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
++
++        context.VerifySaves(Times.Never());
++        Assert.Null(context.Session.NowPlayingItem);
++        Assert.Same(context.Item, stopped.Item);
++        Assert.Equal(positionTicks, stopped.PlaybackPositionTicks);
++        Assert.Equal(expectedCompleted, stopped.PlayedToCompletion);
++        Assert.Single(stopped.Users);
++    }
++
++    [Fact]
++    public async Task OnPlaybackStopped_FromClient_StillSavesUserData()
++    {
++        await using var context = await PlayingContext.Create(true, 30 * TimeSpan.TicksPerMinute);
++        context.UserData.Invocations.Clear();
++
++        await context.Manager.OnPlaybackStopped(new PlaybackStopInfo
++        {
++            ItemId = context.Item.Id,
++            SessionId = context.Session.Id,
++            PositionTicks = 40 * TimeSpan.TicksPerMinute
++        });
++
++        context.VerifySaves(Times.Once());
++    }
++
++    [Fact]
++    public async Task CheckForIdlePlayback_LeavesActiveSessionAlone()
++    {
++        await using var context = await PlayingContext.Create(true, 30 * TimeSpan.TicksPerMinute);
++        context.Session.LastPlaybackCheckIn = DateTime.UtcNow.AddMinutes(-4);
++
++        InvokeIdleCheck(context.Manager);
++
++        Assert.NotNull(context.Session.NowPlayingItem);
++        Assert.False(context.Stopped.Task.IsCompleted);
++    }
++
++    private static void InvokeIdleCheck(Emby.Server.Implementations.Session.SessionManager manager)
++        => typeof(Emby.Server.Implementations.Session.SessionManager)
++            .GetMethod("CheckForIdlePlayback", BindingFlags.Instance | BindingFlags.NonPublic)!
++            .Invoke(manager, [null]);
++
++    private sealed class PlayingContext : IAsyncDisposable
++    {
++        private readonly ILibraryManager? _previousLibraryManager = BaseItem.LibraryManager;
++
++        public required Emby.Server.Implementations.Session.SessionManager Manager { get; init; }
++
++        public required Mock<IUserDataManager> UserData { get; init; }
++
++        public required Movie Item { get; init; }
++
++        public required TaskCompletionSource<PlaybackStopEventArgs> Stopped { get; init; }
++
++        public SessionInfo Session { get; private set; } = null!;
++
++        public static async Task<PlayingContext> Create(bool hasProgress, long? positionTicks)
++        {
++            var user = new User("test", "auth", "reset");
++            var item = new Movie { Id = Guid.NewGuid(), Name = "Film", RunTimeTicks = TimeSpan.TicksPerHour };
++            var stopped = new TaskCompletionSource<PlaybackStopEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
++            var eventManager = new Mock<IEventManager>();
++            eventManager.Setup(x => x.PublishAsync(It.IsAny<PlaybackStopEventArgs>()))
++                .Callback<PlaybackStopEventArgs>(x => stopped.TrySetResult(x))
++                .Returns(Task.CompletedTask);
++            var library = new Mock<ILibraryManager>();
++            library.Setup(x => x.GetItemById(item.Id)).Returns(item);
++            library.Setup(x => x.GetItemById<BaseItem>(item.Id)).Returns(item);
++            var users = new Mock<IUserManager>();
++            users.Setup(x => x.GetUserById(user.Id)).Returns(user);
++            var dto = new Mock<IDtoService>();
++            dto.Setup(x => x.GetBaseItemDto(It.IsAny<BaseItem>(), It.IsAny<DtoOptions>(), It.IsAny<User?>(), It.IsAny<BaseItem?>()))
++                .Returns(() => new BaseItemDto { Id = item.Id, Name = item.Name });
++            var userData = new Mock<IUserDataManager>();
++            userData.Setup(x => x.GetUserData(user, It.IsAny<BaseItem>())).Returns(() => new UserItemData { Key = "key" });
++            userData.Setup(x => x.UpdatePlayState(It.IsAny<BaseItem>(), It.IsAny<UserItemData>(), It.IsAny<long?>()))
++                .Returns((BaseItem _, UserItemData _, long? position) => position > 0.9 * TimeSpan.TicksPerHour);
++
++            // A real stop marks other versions of the film as played, which looks them up here.
++            BaseItem.LibraryManager = library.Object;
++            var context = new PlayingContext
++            {
++                Item = item,
++                Stopped = stopped,
++                UserData = userData,
++                Manager = new Emby.Server.Implementations.Session.SessionManager(
++                    NullLogger<Emby.Server.Implementations.Session.SessionManager>.Instance,
++                    eventManager.Object,
++                    userData.Object,
++                    Mock.Of<IServerConfigurationManager>(x => x.Configuration == new ServerConfiguration()),
++                    library.Object,
++                    users.Object,
++                    Mock.Of<IMusicManager>(),
++                    dto.Object,
++                    Mock.Of<IImageProcessor>(),
++                    Mock.Of<IServerApplicationHost>(),
++                    Mock.Of<IDeviceManager>(),
++                    Mock.Of<IMediaSourceManager>(),
++                    Mock.Of<IHostApplicationLifetime>())
++            };
++            var session = await context.Manager.LogSessionActivity("Client", "1.0.0", "device", "Device", "127.0.0.1", user);
++            context.Session = session;
++            await context.Manager.OnPlaybackStart(new PlaybackStartInfo { ItemId = item.Id, SessionId = session.Id, PositionTicks = hasProgress ? 0 : positionTicks });
++            if (hasProgress)
++            {
++                await context.Manager.OnPlaybackProgress(new PlaybackProgressInfo { ItemId = item.Id, SessionId = session.Id, PositionTicks = positionTicks, IsPaused = true });
++            }
++
++            session.StopAutomaticProgress();
++            session.LastPlaybackCheckIn = DateTime.UtcNow.AddMinutes(-6);
++            return context;
++        }
++
++        public void VerifySaves(Times times)
++            => UserData.Verify(
++                x => x.SaveUserData(It.IsAny<User>(), It.IsAny<BaseItem>(), It.IsAny<UserItemData>(), It.IsAny<UserDataSaveReason>(), It.IsAny<CancellationToken>()),
++                times);
++
++        public async ValueTask DisposeAsync()
++        {
++            await Manager.DisposeAsync();
++            BaseItem.LibraryManager = _previousLibraryManager!;
++        }
++    }
+ }

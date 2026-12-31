@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sinful1992 <sinful1992@gmail.com>
+Date: Thu, 31 Dec 2026 11:07:26 +0000
+Subject: [PATCH] Release the request of a failed transcode start (upstream PR
+ #19075)
+
+A job that exits before its first segment has already dropped its cancellation source, so the check that hands
+the job to the clean-up never matched. The request stayed active for ever and every later request of the same
+play session waited for it.
+---
+ .../Controllers/DynamicHlsController.cs       |  2 +-
+ .../Controllers/DynamicHlsSegmentTests.cs     | 34 +++++++++++++++++++
+ 2 files changed, 35 insertions(+), 1 deletion(-)
+
+diff --git a/Jellyfin.Api/Controllers/DynamicHlsController.cs b/Jellyfin.Api/Controllers/DynamicHlsController.cs
+index 4a3ded3cf0..d8552b53b7 100644
+--- a/Jellyfin.Api/Controllers/DynamicHlsController.cs
++++ b/Jellyfin.Api/Controllers/DynamicHlsController.cs
+@@ -1540,7 +1540,7 @@ public class DynamicHlsController : BaseJellyfinApiController
+                             if (cancellationTokenSource is not null)
+                             {
+                                 var startedJob = state.TranscodingJob ?? _transcodeManager.GetTranscodingJob(playlistPath, TranscodingJobType);
+-                                if (startedJob?.CancellationTokenSource == cancellationTokenSource)
++                                if (!ReferenceEquals(startedJob, jobToWaitFor))
+                                 {
+                                     job = startedJob;
+                                 }
+diff --git a/tests/Jellyfin.Api.Tests/Controllers/DynamicHlsSegmentTests.cs b/tests/Jellyfin.Api.Tests/Controllers/DynamicHlsSegmentTests.cs
+index 9ad6a41543..7f3913ca38 100644
+--- a/tests/Jellyfin.Api.Tests/Controllers/DynamicHlsSegmentTests.cs
++++ b/tests/Jellyfin.Api.Tests/Controllers/DynamicHlsSegmentTests.cs
+@@ -10,7 +10,9 @@ using AutoFixture;
+ using AutoFixture.AutoMoq;
+ using Jellyfin.Api.Controllers;
+ using Jellyfin.Api.Helpers;
++using MediaBrowser.Common;
+ using MediaBrowser.Common.Configuration;
++using MediaBrowser.Controller;
+ using MediaBrowser.Controller.Configuration;
+ using MediaBrowser.Controller.Entities;
+ using MediaBrowser.Controller.Entities.Audio;
+@@ -49,6 +51,8 @@ public sealed class DynamicHlsSegmentTests : IAsyncLifetime
+         configuration.Setup(x => x.GetConfiguration("encoding"))
+             .Returns(new EncodingOptions { TranscodingTempPath = _directory.FullName });
+         configuration.SetupGet(x => x.CommonApplicationPaths).Returns(Mock.Of<IApplicationPaths>());
++        configuration.SetupGet(x => x.ApplicationPaths)
++            .Returns(Mock.Of<IServerApplicationPaths>(x => x.LogDirectoryPath == _directory.FullName));
+         _fixture.Inject(configuration.Object);
+         _fixture.Inject<ILoggerFactory>(NullLoggerFactory.Instance);
+         _fixture.Inject<ILogger<DynamicHlsController>>(NullLogger<DynamicHlsController>.Instance);
+@@ -89,6 +93,8 @@ public sealed class DynamicHlsSegmentTests : IAsyncLifetime
+         sources.Setup(x => x.GetPlaybackMediaSources(_item, null, false, false, It.IsAny<CancellationToken>()))
+             .ReturnsAsync(new[] { source });
+         _fixture.Inject(sources.Object);
++        // The dotnet host rejects FFmpeg arguments, so every transcode exits with an error on all platforms.
++        _fixture.Inject(Mock.Of<IMediaEncoder>(x => x.EncoderPath == "dotnet"));
+         _fixture.Inject(_fixture.Create<EncodingHelper>());
+         _manager = _fixture.Create<TranscodeManager>();
+         _fixture.Inject<ITranscodeManager>(_manager);
+@@ -263,6 +269,34 @@ public sealed class DynamicHlsSegmentTests : IAsyncLifetime
+         Assert.Equal(0, _job.ActiveRequestCount);
+     }
+ 
++    /// <summary>
++    /// A start that fails must not count as an active request for ever, or every later request of the play session waits for it.
++    /// </summary>
++    /// <param name="hasFinishedJob">Whether an earlier job of the same playlist is still registered.</param>
++    /// <returns>A task.</returns>
++    [Theory]
++    [InlineData(true)]
++    [InlineData(false)]
++    public async Task FailedStart_ReleasesRequestSoRetryDoesNotWait(bool hasFinishedJob)
++    {
++        _job.HasExited = true;
++        if (!hasFinishedJob)
++        {
++            await _manager.KillTranscodingJobs("device", "session", _ => false);
++        }
++
++        for (var attempt = 0; attempt < 3; attempt++)
++        {
++            var request = Request(0, TestContext.Current.CancellationToken);
++            await Assert.ThrowsAsync<FfmpegException>(() => AwaitResult(request.Result));
++
++            var failedJob = _manager.GetTranscodingJob(_job.Path!, TranscodingJobType.Hls);
++            Assert.NotNull(failedJob);
++            Assert.NotSame(_job, failedJob);
++            Assert.Equal(0, failedJob.ActiveRequestCount);
++        }
++    }
++
+     /// <summary>
+     /// Converted audio starts below zero (encoder delay). fMP4 stores that time as an unsigned number, and media3 before
+     /// 1.12 refuses the result, so fMP4 must be shifted to start at zero or later. MPEG-TS has no such field.
