@@ -3,7 +3,7 @@
 Releases of the local Jellyfin fork. Each entry is one built,
 gated and smoke-tested image.
 
-## 12.4-p7 — 2026-12-31 (task 293)
+## 12.4-p7 — 2026-12-31 (task 293), live 14:00 UTC
 
 Two fixes and a newer base image, picked in task 293 (team repo task293/server.md). Patches 0001-0033 unchanged.
 
